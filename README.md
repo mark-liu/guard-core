@@ -21,12 +21,16 @@ Claude Code hook).
   code must reproduce the previous release's golden output byte for byte; a release that changes
   detection must justify every diff against the eval corpora.
 - **Consumers pin by git tag**, so a pattern change ships only when each tool opts in.
+- **Consumer pattern sets.** mcpguard scans the full table (`Engine::with_allow`). webguard passes
+  its own 37 patterns plus operator YAML through `Engine::try_with_patterns`, which skips a regex
+  that fails to compile and returns it, where `with_patterns` panics.
 
 ## Known issues
 
-- webguard still runs its own matcher; moving it onto this engine is the next step.
-- The pattern table is mcpguard's; webguard's 37 patterns are a drifted subset (10 regexes, 2
-  severities) pending reconciliation.
+- webguard's 37 patterns are a drifted subset of this table (10 regexes, 2 severities) pending
+  reconciliation, so the two tools still detect differently on the same text.
+- `find_literals` and `find_regexes` keep webguard 0.5.8 semantics (non-overlapping literals, no
+  dedup, caller-lowercased view) and may fold into one scan policy in a later minor.
 
 ## License
 
