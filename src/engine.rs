@@ -322,20 +322,21 @@ impl Engine {
 
     /// find_literals returns post-allowlist literal hits from a NON-overlapping
     /// leftmost scan of `text`, for callers that lowercase their own views.
+    /// No dedup: callers whose pattern sets may repeat an id merge hits themselves.
     pub fn find_literals(&self, text: &str) -> Vec<Match> {
         let found = self
             .ac
             .find_iter(text)
             .map(|m| self.literal_match(m, text))
             .collect();
-        self.finish(found)
+        self.allowed(found)
     }
 
-    /// find_regexes returns post-allowlist regex hits in `text`; offsets index `text`.
+    /// find_regexes returns post-allowlist regex hits in `text` (no dedup); offsets index `text`.
     pub fn find_regexes(&self, text: &str) -> Vec<Match> {
         let mut found = Vec::new();
         self.regex_hits(text, &mut found);
-        self.finish(found)
+        self.allowed(found)
     }
 
     /// matches_in returns the post-allowlist matches in `text`, whose offsets index
@@ -406,7 +407,7 @@ impl Engine {
 
         // Regex matching on original text.
         self.regex_hits(text, &mut matches);
-        self.finish(matches)
+        dedup(self.allowed(matches))
     }
 
     fn literal_match(&self, mat: aho_corasick::Match, text: &str) -> Match {
@@ -435,12 +436,12 @@ impl Engine {
 
     /// Applies the operator suppression list, the single choke point every scan
     /// path shares, so an allowed match never reaches scoring or the critical
-    /// short-circuit; then dedups.
-    fn finish(&self, mut matches: Vec<Match>) -> Vec<Match> {
+    /// short-circuit.
+    fn allowed(&self, mut matches: Vec<Match>) -> Vec<Match> {
         if !self.allow.is_empty() {
             matches.retain(|m| !self.allow.suppresses(m));
         }
-        dedup(matches)
+        matches
     }
 
     /// score sums weighted match scores with category diversity bonus.
