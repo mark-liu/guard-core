@@ -320,10 +320,22 @@ impl Engine {
         self.verdict_from_matches(all, &items, start)
     }
 
-    /// find returns the post-allowlist matches in `text` exactly as given (no fold),
-    /// for callers that build their own normalised views; offsets index `text`.
-    pub fn find(&self, text: &str) -> Vec<Match> {
-        self.scan_text(text)
+    /// find_literals returns post-allowlist literal hits from a NON-overlapping
+    /// leftmost scan of `text`, for callers that lowercase their own views.
+    pub fn find_literals(&self, text: &str) -> Vec<Match> {
+        let found = self
+            .ac
+            .find_iter(text)
+            .map(|m| self.literal_match(m, text))
+            .collect();
+        self.finish(found)
+    }
+
+    /// find_regexes returns post-allowlist regex hits in `text`; offsets index `text`.
+    pub fn find_regexes(&self, text: &str) -> Vec<Match> {
+        let mut found = Vec::new();
+        self.regex_hits(text, &mut found);
+        self.finish(found)
     }
 
     /// matches_in returns the post-allowlist matches in `text`, whose offsets index
@@ -389,40 +401,45 @@ impl Engine {
         // "<|im_start|>system") must BOTH fire. Non-overlapping find_iter would
         // report only the shorter, first-ending match and drop the other.
         for mat in self.ac.find_overlapping_iter(text) {
-            let entry = &self.ac_entries[mat.pattern()];
-            let pat = &entry.pattern;
-            let offset = mat.start();
-            let matched_text = &text[mat.start()..mat.end()];
-            matches.push(Match {
-                pattern_id: pat.id.to_string(),
-                category: pat.category.to_string(),
-                severity: pat.severity.as_str().to_string(),
-                text: matched_text.to_string(),
-                offset,
-            });
+            matches.push(self.literal_match(mat, text));
         }
 
         // Regex matching on original text.
-        for re_entry in &self.regexes {
-            for mat in re_entry.re.find_iter(text) {
-                let pat = &re_entry.pattern;
-                matches.push(Match {
-                    pattern_id: pat.id.to_string(),
-                    category: pat.category.to_string(),
-                    severity: pat.severity.as_str().to_string(),
-                    text: mat.as_str().to_string(),
-                    offset: mat.start(),
-                });
-            }
-        }
+        self.regex_hits(text, &mut matches);
+        self.finish(matches)
+    }
 
-        // Apply the operator suppression list here, the single choke point
-        // both scan() and aggregate_scan() share, so an allowed match never
-        // reaches scoring, the diversity bonus, or the critical short-circuit.
+    fn literal_match(&self, mat: aho_corasick::Match, text: &str) -> Match {
+        let pat = &self.ac_entries[mat.pattern()].pattern;
+        Match {
+            pattern_id: pat.id.to_string(),
+            category: pat.category.to_string(),
+            severity: pat.severity.as_str().to_string(),
+            text: text[mat.start()..mat.end()].to_string(),
+            offset: mat.start(),
+        }
+    }
+
+    fn regex_hits(&self, text: &str, out: &mut Vec<Match>) {
+        for re_entry in &self.regexes {
+            let pat = &re_entry.pattern;
+            out.extend(re_entry.re.find_iter(text).map(|mat| Match {
+                pattern_id: pat.id.to_string(),
+                category: pat.category.to_string(),
+                severity: pat.severity.as_str().to_string(),
+                text: mat.as_str().to_string(),
+                offset: mat.start(),
+            }));
+        }
+    }
+
+    /// Applies the operator suppression list, the single choke point every scan
+    /// path shares, so an allowed match never reaches scoring or the critical
+    /// short-circuit; then dedups.
+    fn finish(&self, mut matches: Vec<Match>) -> Vec<Match> {
         if !self.allow.is_empty() {
             matches.retain(|m| !self.allow.suppresses(m));
         }
-
         dedup(matches)
     }
 
