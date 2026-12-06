@@ -1,4 +1,6 @@
-"""Classify per-sample differences between two golden dumps without printing sample text."""
+"""Classify per-sample differences between two webguard golden dumps without printing sample text.
+
+mcpguard dumps have another shape; their parity check is a byte-for-byte hash compare."""
 
 import collections
 import json
@@ -6,9 +8,12 @@ import sys
 
 
 def load(path):
-    """Map (id, sens) to the result list of one golden dump file."""
+    """Map (id, sens) to the result list of one webguard golden dump file."""
     with open(path) as fh:
-        return {(r["id"], r["sens"]): r["results"] for r in map(json.loads, fh)}
+        rows = [json.loads(line) for line in fh]
+    if rows and "results" not in rows[0]:
+        sys.exit(f"{path}: not a webguard golden dump")
+    return {(r["id"], r["sens"]): r["results"] for r in rows}
 
 
 def key(m):
