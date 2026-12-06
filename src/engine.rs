@@ -237,13 +237,17 @@ impl Engine {
     /// Creates a scanner engine with an operator suppression list applied
     /// between matching and scoring.
     pub fn with_allow(sensitivity: &str, allow: Allow) -> Self {
+        Self::with_patterns(sensitivity, allow, all_patterns())
+    }
+
+    /// Creates a scanner engine over a caller-chosen pattern set, e.g. one
+    /// consumer's subset of the shared table plus its own extras.
+    pub fn with_patterns(sensitivity: &str, allow: Allow, defs: Vec<Pattern>) -> Self {
         let threshold = match sensitivity.to_lowercase().as_str() {
             "low" => 2.0,
             "high" => 0.5,
             _ => 1.0, // medium
         };
-
-        let defs = all_patterns();
 
         let mut ac_patterns: Vec<String> = Vec::new();
         let mut ac_entries: Vec<LiteralEntry> = Vec::new();
@@ -314,6 +318,12 @@ impl Engine {
             all.extend(found);
         }
         self.verdict_from_matches(all, &items, start)
+    }
+
+    /// find returns the post-allowlist matches in `text` exactly as given (no fold),
+    /// for callers that build their own normalised views; offsets index `text`.
+    pub fn find(&self, text: &str) -> Vec<Match> {
+        self.scan_text(text)
     }
 
     /// matches_in returns the post-allowlist matches in `text`, whose offsets index
