@@ -7,8 +7,15 @@ license = "MIT OR GPL-3.0"
 repository = "https://github.com/mark-liu/guard-core"
 
 [dependencies]
+# Scan engine: ASCII case-insensitive literal matching with stable byte offsets
+# (see mcpguard SPEC §5.1: aho-corasick avoids the lower-then-slice panic trap).
 aho-corasick = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
+# Complete Unicode general-category lookup (O(1) table) for strip_invisible's
+# Cf-format-char removal, matching Go's unicode.In(r, unicode.Cf) exactly. A
+# hand-rolled range table drifts from the real category and leaves Cf chars
+# (e.g. U+0890) un-stripped, which is a detection-evasion gap (mcpguard SPEC §5.3).
 unicode-general-category = "1"
+# NFKC for the fold pass: fullwidth / compatibility forms must match their ASCII spelling.
 unicode-normalization = "0.1"
