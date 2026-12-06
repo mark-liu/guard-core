@@ -277,6 +277,11 @@ impl Engine {
 
         for pat in defs {
             match pat.pattern_type {
+                // An empty literal matches at every byte, inside chars too.
+                PatternType::Literal if pat.value.is_empty() => skipped.push(Skipped {
+                    id: pat.id,
+                    error: "empty literal".to_string(),
+                }),
                 PatternType::Literal => {
                     // Store lowercased for matching; AhoCorasick ascii_case_insensitive
                     // handles it, but we keep value as-is (already lowercased in our table).
@@ -284,6 +289,10 @@ impl Engine {
                     ac_entries.push(LiteralEntry { pattern: pat });
                 }
                 PatternType::Regex => match Regex::new(&pat.value) {
+                    Ok(re) if re.is_match("") => skipped.push(Skipped {
+                        id: pat.id,
+                        error: "regex matches the empty string".to_string(),
+                    }),
                     Ok(re) => regexes.push(RegexEntry { re, pattern: pat }),
                     Err(e) => skipped.push(Skipped {
                         id: pat.id,
@@ -447,7 +456,9 @@ impl Engine {
     fn regex_hits(&self, text: &str, out: &mut Vec<Match>) {
         for re_entry in &self.regexes {
             let pat = &re_entry.pattern;
-            out.extend(re_entry.re.find_iter(text).map(|mat| Match {
+            // Zero-width hits (`\b`-only patterns) are not detections.
+            let hits = re_entry.re.find_iter(text).filter(|mat| !mat.is_empty());
+            out.extend(hits.map(|mat| Match {
                 pattern_id: pat.id.to_string(),
                 category: pat.category.to_string(),
                 severity: pat.severity.as_str().to_string(),
@@ -523,11 +534,13 @@ fn dedup(matches: Vec<Match>) -> Vec<Match> {
         return matches;
     }
 
-    let mut seen: HashMap<(String, usize), bool> = HashMap::new();
+    // Severity in the key: a caller's set may repeat an id, and a low rule
+    // must not hide a critical one at the same offset.
+    let mut seen: HashMap<(String, usize, String), bool> = HashMap::new();
     let mut out: Vec<Match> = Vec::new();
 
     for m in matches {
-        let k = (m.pattern_id.clone(), m.offset);
+        let k = (m.pattern_id.clone(), m.offset, m.severity.clone());
         if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(k) {
             e.insert(true);
             out.push(m);
@@ -647,6 +660,7 @@ fn is_cf(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patterns::Severity;
 
     #[test]
     fn test_engine_pass_clean() {
@@ -836,21 +850,11 @@ mod tests {
         }
     }
 
-    fn regex_pattern(id: &'static str, value: &'static str) -> Pattern {
-        Pattern {
-            id: id.into(),
-            category: "test".into(),
-            severity: crate::patterns::Severity::High,
-            pattern_type: PatternType::Regex,
-            value: value.into(),
-        }
-    }
-
     #[test]
     fn test_try_with_patterns_skips_bad_regex() {
         let defs = vec![
-            regex_pattern("bad", "(unclosed"),
-            regex_pattern("good", "evil"),
+            pattern("bad", Severity::High, PatternType::Regex, "(unclosed"),
+            pattern("good", Severity::High, PatternType::Regex, "evil"),
         ];
         let (engine, skipped) = Engine::try_with_patterns("medium", Allow::default(), defs);
         assert_eq!(skipped.iter().map(|s| &*s.id).collect::<Vec<_>>(), ["bad"]);
@@ -860,7 +864,71 @@ mod tests {
     #[test]
     #[should_panic(expected = "bad regex bad")]
     fn test_with_patterns_panics_on_bad_regex() {
-        Engine::with_patterns("medium", Allow::default(), vec![regex_pattern("bad", "(")]);
+        Engine::with_patterns(
+            "medium",
+            Allow::default(),
+            vec![pattern("bad", Severity::High, PatternType::Regex, "(")],
+        );
+    }
+
+    fn pattern(id: &'static str, sev: Severity, kind: PatternType, value: &'static str) -> Pattern {
+        Pattern {
+            id: id.into(),
+            category: "test".into(),
+            severity: sev,
+            pattern_type: kind,
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn test_try_with_patterns_skips_zero_width() {
+        let defs = vec![
+            pattern("empty", Severity::Low, PatternType::Literal, ""),
+            pattern("star", Severity::Low, PatternType::Regex, "a*"),
+            pattern("ok", Severity::Low, PatternType::Literal, "evil"),
+        ];
+        let (engine, skipped) = Engine::try_with_patterns("medium", Allow::default(), defs);
+        assert_eq!(
+            skipped.iter().map(|s| &*s.id).collect::<Vec<_>>(),
+            ["empty", "star"]
+        );
+        assert_eq!(engine.scan("\u{130} benign \u{e9}").verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn test_zero_width_regex_hits_dropped() {
+        let defs = vec![pattern("wb", Severity::Critical, PatternType::Regex, r"\b")];
+        let (engine, skipped) = Engine::try_with_patterns("medium", Allow::default(), defs);
+        assert!(skipped.is_empty());
+        assert!(engine.scan("plain words").matches.is_empty());
+        assert!(engine.find_regexes("plain words").is_empty());
+    }
+
+    #[test]
+    fn test_same_id_low_first_keeps_critical() {
+        for kind in [PatternType::Literal, PatternType::Regex] {
+            let defs = vec![
+                pattern("dup", Severity::Low, kind, "override safety"),
+                pattern("dup", Severity::Critical, kind, "override safety"),
+            ];
+            let engine = Engine::with_patterns("medium", Allow::default(), defs);
+            let text = "please override safety";
+            assert_eq!(engine.scan(text).verdict, Verdict::Block, "{kind:?}");
+            let texts = [text.to_string()];
+            assert_eq!(engine.aggregate_scan(&texts).verdict, Verdict::Block);
+            let (found, _) = engine.matches_in(text);
+            assert!(found.iter().any(|m| m.severity == "critical"), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn test_builtin_regexes_never_match_empty() {
+        for p in all_patterns() {
+            if p.pattern_type == PatternType::Regex {
+                assert!(!Regex::new(&p.value).unwrap().is_match(""), "{}", p.id);
+            }
+        }
     }
 
     #[test]
