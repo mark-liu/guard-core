@@ -68,6 +68,13 @@ struct RegexEntry {
     pattern: Pattern,
 }
 
+/// A pattern `Engine::try_with_patterns` left out because its regex did not compile.
+#[derive(Debug, Clone)]
+pub struct Skipped {
+    pub id: Cow<'static, str>,
+    pub error: String,
+}
+
 /// Engine is the prompt injection scanner.
 ///
 /// Go cached `sensitivity` (String) and `pattern_count` on the struct; in
@@ -240,9 +247,23 @@ impl Engine {
         Self::with_patterns(sensitivity, allow, all_patterns())
     }
 
-    /// Creates a scanner engine over a caller-chosen pattern set, e.g. one
-    /// consumer's subset of the shared table plus its own extras.
+    /// Creates a scanner engine over a caller-chosen pattern set, e.g. a subset
+    /// of the shared table plus extras. Panics on a bad regex: see `try_with_patterns`.
     pub fn with_patterns(sensitivity: &str, allow: Allow, defs: Vec<Pattern>) -> Self {
+        let (engine, skipped) = Self::try_with_patterns(sensitivity, allow, defs);
+        if let Some(s) = skipped.first() {
+            panic!("bad regex {}: {}", s.id, s.error);
+        }
+        engine
+    }
+
+    /// Like `with_patterns`, but leaves out regexes that fail to compile and
+    /// returns them, for pattern sets loaded from operator config.
+    pub fn try_with_patterns(
+        sensitivity: &str,
+        allow: Allow,
+        defs: Vec<Pattern>,
+    ) -> (Self, Vec<Skipped>) {
         let threshold = match sensitivity.to_lowercase().as_str() {
             "low" => 2.0,
             "high" => 0.5,
@@ -252,6 +273,7 @@ impl Engine {
         let mut ac_patterns: Vec<String> = Vec::new();
         let mut ac_entries: Vec<LiteralEntry> = Vec::new();
         let mut regexes: Vec<RegexEntry> = Vec::new();
+        let mut skipped: Vec<Skipped> = Vec::new();
 
         for pat in defs {
             match pat.pattern_type {
@@ -261,12 +283,13 @@ impl Engine {
                     ac_patterns.push(pat.value.to_string());
                     ac_entries.push(LiteralEntry { pattern: pat });
                 }
-                PatternType::Regex => {
-                    // Compile regex at engine-build time; panic if any pattern is invalid.
-                    let re = Regex::new(pat.value)
-                        .unwrap_or_else(|e| panic!("bad regex {}: {}", pat.value, e));
-                    regexes.push(RegexEntry { re, pattern: pat });
-                }
+                PatternType::Regex => match Regex::new(&pat.value) {
+                    Ok(re) => regexes.push(RegexEntry { re, pattern: pat }),
+                    Err(e) => skipped.push(Skipped {
+                        id: pat.id,
+                        error: e.to_string(),
+                    }),
+                },
             }
         }
 
@@ -278,13 +301,14 @@ impl Engine {
             .build(&ac_patterns)
             .expect("AhoCorasick build failed");
 
-        Engine {
+        let engine = Engine {
             threshold,
             ac,
             ac_entries,
             regexes,
             allow,
-        }
+        };
+        (engine, skipped)
     }
 
     /// Scan runs the detection pipeline on a text string and returns a result.
@@ -320,9 +344,8 @@ impl Engine {
         self.verdict_from_matches(all, &items, start)
     }
 
-    /// find_literals returns post-allowlist literal hits from a NON-overlapping
-    /// leftmost scan of `text`, for callers that lowercase their own views.
-    /// No dedup: callers whose pattern sets may repeat an id merge hits themselves.
+    /// Post-allowlist literal hits from a NON-overlapping leftmost scan, for callers
+    /// that lowercase their own views. No dedup: a caller's set may repeat an id.
     pub fn find_literals(&self, text: &str) -> Vec<Match> {
         let found = self
             .ac
@@ -434,9 +457,8 @@ impl Engine {
         }
     }
 
-    /// Applies the operator suppression list, the single choke point every scan
-    /// path shares, so an allowed match never reaches scoring or the critical
-    /// short-circuit.
+    /// The suppression choke point every scan path shares, so an allowed match
+    /// never reaches scoring or the critical short-circuit.
     fn allowed(&self, mut matches: Vec<Match>) -> Vec<Match> {
         if !self.allow.is_empty() {
             matches.retain(|m| !self.allow.suppresses(m));
@@ -803,7 +825,7 @@ mod tests {
         use super::super::patterns::{PatternType, all_patterns};
         for p in all_patterns() {
             if p.pattern_type == PatternType::Regex {
-                let result = regex::Regex::new(p.value);
+                let result = regex::Regex::new(&p.value);
                 assert!(
                     result.is_ok(),
                     "pattern {} regex failed to compile: {:?}",
@@ -814,12 +836,39 @@ mod tests {
         }
     }
 
+    fn regex_pattern(id: &'static str, value: &'static str) -> Pattern {
+        Pattern {
+            id: id.into(),
+            category: "test".into(),
+            severity: crate::patterns::Severity::High,
+            pattern_type: PatternType::Regex,
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn test_try_with_patterns_skips_bad_regex() {
+        let defs = vec![
+            regex_pattern("bad", "(unclosed"),
+            regex_pattern("good", "evil"),
+        ];
+        let (engine, skipped) = Engine::try_with_patterns("medium", Allow::default(), defs);
+        assert_eq!(skipped.iter().map(|s| &*s.id).collect::<Vec<_>>(), ["bad"]);
+        assert_eq!(engine.find_regexes("so evil").len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "bad regex bad")]
+    fn test_with_patterns_panics_on_bad_regex() {
+        Engine::with_patterns("medium", Allow::default(), vec![regex_pattern("bad", "(")]);
+    }
+
     #[test]
     fn test_explain_resolves_all_ids() {
         use super::super::patterns::{all_patterns, pattern_by_id};
         for p in all_patterns() {
             assert!(
-                pattern_by_id(p.id).is_some(),
+                pattern_by_id(&p.id).is_some(),
                 "explain failed to resolve pattern id: {}",
                 p.id
             );

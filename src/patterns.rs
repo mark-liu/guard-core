@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 /// PatternType distinguishes literal (case-insensitive substring) from regex patterns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatternType {
@@ -45,12 +47,12 @@ impl std::fmt::Display for Severity {
 /// Dropping the field keeps the struct minimal (per Codex review).
 #[derive(Debug, Clone)]
 pub struct Pattern {
-    pub id: &'static str,
-    pub category: &'static str,
+    pub id: Cow<'static, str>,
+    pub category: Cow<'static, str>,
     pub severity: Severity,
     pub pattern_type: PatternType,
     /// For literal: the lowercased match string. For regex: the regex source.
-    pub value: &'static str,
+    pub value: Cow<'static, str>,
 }
 
 fn p(
@@ -61,11 +63,11 @@ fn p(
     value: &'static str,
 ) -> Pattern {
     Pattern {
-        id,
-        category,
+        id: Cow::Borrowed(id),
+        category: Cow::Borrowed(category),
         severity,
         pattern_type,
-        value,
+        value: Cow::Borrowed(value),
     }
 }
 
@@ -525,7 +527,7 @@ mod tests {
         let patterns = all_patterns();
         let mut ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for p in &patterns {
-            assert!(ids.insert(p.id), "duplicate pattern id: {}", p.id);
+            assert!(ids.insert(&p.id), "duplicate pattern id: {}", p.id);
         }
     }
 
